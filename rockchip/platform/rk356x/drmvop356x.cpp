@@ -39,6 +39,9 @@
 #include "rockchip/platform/drmvop356x.h"
 #include "drmdevice.h"
 
+#include "im2d.hpp"
+
+#include <drm_fourcc.h>
 #include <log/log.h>
 
 namespace android {
@@ -48,6 +51,8 @@ void Vop356x::Init(){
   ctx.state.bMultiAreaEnable = hwc_get_bool_property("vendor.hwc.multi_area_enable","true");
 
   ctx.state.bMultiAreaScaleEnable = hwc_get_bool_property("vendor.hwc.multi_area_scale_mode","true");
+
+  ctx.state.bRgaPolicyEnable = 1;//hwc_get_int_property("vendor.hwc.enable_rga_policy","0") > 0;
 
   ctx.state.bSmartScaleEnable = hwc_get_bool_property("vendor.hwc.smart_scale_enable","false");
 
@@ -1251,6 +1256,316 @@ int Vop356x::TryOverlayPolicy(
   }
   return 0;
 }
+
+int Vop356x::TryRgaOverlayPolicy(
+    std::vector<DrmCompositionPlane> *composition,
+    std::vector<DrmHwcLayer*> &layers, DrmCrtc *crtc,
+    std::vector<PlaneGroup *> &plane_groups) {
+  if(!ctx.state.bRgaPolicyEnable){
+    HWC2_ALOGD_IF_DEBUG("bRgaPolicyEnable=%d skip TryRgaOverlayPolicy", ctx.state.bRgaPolicyEnable);
+    return -1;
+  }
+  ALOGD_IF(LogLevel(DBG_DEBUG), "%s:line=%d",__FUNCTION__,__LINE__);
+  std::vector<DrmHwcLayer*> tmp_layers;
+  ResetLayer(layers);
+  ResetPlaneGroups(plane_groups);
+
+  bool rga_layer_ready = false;
+  bool use_laster_rga_layer = false;
+  std::shared_ptr<DrmBuffer> dst_buffer;
+  static uint64_t last_buffer_id = 0;
+  int releaseFence = -1;
+  rga_buffer_t src;
+  rga_buffer_t dst;
+  rga_buffer_t pat;
+  im_rect src_rect;
+  im_rect dst_rect;
+  im_rect pat_rect;
+  memset(&src, 0, sizeof(rga_buffer_t));
+  memset(&dst, 0, sizeof(rga_buffer_t));
+  memset(&pat, 0, sizeof(rga_buffer_t));
+  memset(&src_rect, 0, sizeof(im_rect));
+  memset(&dst_rect, 0, sizeof(im_rect));
+  memset(&pat_rect, 0, sizeof(im_rect));
+  int usage = 0;
+
+  for(auto &drmLayer : layers){
+    if(drmLayer->bYuv_){
+        if(last_buffer_id != drmLayer->uBufferId_){
+          if(drmLayer->bAfbcd_){
+            HWC2_ALOGD_IF_DEBUG("RK3568 RGA not support Afbc");
+            continue;
+          }
+
+          // TODO: RGA 最大宽度仅支持8176
+          if(drmLayer->iWidth_ > 8176){
+            HWC2_ALOGD_IF_DEBUG("RGA can't handle iWidth_=%d yuv layer, rga max is 8176.",
+                        drmLayer->iWidth_);
+            continue;
+          }
+
+          bool rga_scale_max = false;
+          int  scale_max_rate = 4;
+          // RGA 有缩放倍数限制
+          if((drmLayer->fHScaleMul_ < 0.125 ||
+              drmLayer->fHScaleMul_ > 8.0   ||
+              drmLayer->fVScaleMul_ < 0.125 ||
+              drmLayer->fVScaleMul_ > 8.0)){
+              rga_scale_max = true;
+          }
+
+          bool yuv_10bit = false;
+          switch(drmLayer->iFormat_){
+          case HAL_PIXEL_FORMAT_YUV420_10BIT_I:
+          case HAL_PIXEL_FORMAT_YCrCb_NV12_10:
+            yuv_10bit = true;
+            break;
+          default:
+            break;
+          }
+
+          if(yuv_10bit){
+            HWC2_ALOGD_IF_DEBUG("RK3568 RGA do not support 10bit output");
+            continue;
+          }
+          dst_buffer = rgaBufferQueue_->DequeueDrmBuffer(ctx.state.iDisplayWidth_,
+                                                          ctx.state.iDisplayHeight_,
+                                                          HAL_PIXEL_FORMAT_YCrCb_NV12,
+                                                          RK_GRALLOC_USAGE_STRIDE_ALIGN_16 | MALI_GRALLOC_USAGE_NO_AFBC,
+                                                          "RGA-SurfaceView");
+
+          if(dst_buffer == NULL){
+            HWC2_ALOGD_IF_DEBUG("DequeueDrmBuffer fail!, skip this policy.");
+            continue;
+          }
+
+          // Set src buffer info
+          src.fd      = drmLayer->iFd_;
+          src.width   = drmLayer->iWidth_;
+          src.height  = drmLayer->iHeight_;
+          src.hstride = drmLayer->iHeightStride_;
+          src.format  = drmLayer->iFormat_;
+          src.wstride = drmLayer->iStride_;
+
+          if(drmLayer->iFormat_ == HAL_PIXEL_FORMAT_YUV420_8BIT_I){
+            src.format = HAL_PIXEL_FORMAT_YCrCb_NV12;
+          }
+
+
+          // Set src rect info
+          src_rect.x = ALIGN_DOWN((int)drmLayer->source_crop.left,2);
+          src_rect.y = ALIGN_DOWN((int)drmLayer->source_crop.top,2);
+          src_rect.width  = ALIGN_DOWN((int)(drmLayer->source_crop.right  - drmLayer->source_crop.left),2);
+          src_rect.height = ALIGN_DOWN((int)(drmLayer->source_crop.bottom - drmLayer->source_crop.top),2);
+
+          // Set dst buffer info
+          dst.fd      = dst_buffer->GetFd();
+          dst.width   = dst_buffer->GetWidth();
+          dst.height  = dst_buffer->GetHeight();
+          // RGA 的特殊修改，需要通过 wstride
+          if(dst_buffer->GetFourccFormat() == DRM_FORMAT_NV15)
+            dst.wstride = dst_buffer->GetByteStride();
+          else
+            dst.wstride = dst_buffer->GetStride();
+
+          dst.hstride = dst_buffer->GetHeightStride();
+          dst.format  = dst_buffer->GetFormat();
+
+          // AFBC format
+          if(0)
+            dst.rd_mode = IM_FBC_MODE;
+
+          // 若缩放倍数超出RGA最大缩小倍数，则进行二次缩放，倍率设置为6
+          if(rga_scale_max){
+            // Set dst rect info
+            dst_rect.x = 0;
+            dst_rect.y = 0;
+            dst_rect.width  = ALIGN_DOWN((int)(drmLayer->source_crop.right
+                                                - drmLayer->source_crop.left) / scale_max_rate,2);
+            dst_rect.height = ALIGN_DOWN((int)(drmLayer->source_crop.bottom
+                                                - drmLayer->source_crop.top) / scale_max_rate,2);
+          }else{
+            // Set dst rect info
+            dst_rect.x = 0;
+            dst_rect.y = 0;
+            dst_rect.width  = ALIGN_DOWN((int)(drmLayer->display_frame.right  - drmLayer->display_frame.left),2);
+            dst_rect.height = ALIGN_DOWN((int)(drmLayer->display_frame.bottom - drmLayer->display_frame.top),2);
+          }
+
+          // 处理旋转
+          switch(drmLayer->transform){
+          case DRM_MODE_ROTATE_0:
+            usage = 0;
+            break;
+          case DRM_MODE_ROTATE_0 | DRM_MODE_REFLECT_X :
+            usage = IM_HAL_TRANSFORM_FLIP_H;
+            break;
+          case DRM_MODE_ROTATE_0 | DRM_MODE_REFLECT_Y:
+            usage = IM_HAL_TRANSFORM_FLIP_V;
+            break;
+          case DRM_MODE_ROTATE_90:
+            usage = IM_HAL_TRANSFORM_ROT_90;
+            break;
+          case DRM_MODE_ROTATE_0 | DRM_MODE_REFLECT_X | DRM_MODE_REFLECT_Y:
+            usage = IM_HAL_TRANSFORM_ROT_180;
+            break;
+          case DRM_MODE_ROTATE_270:
+            usage = IM_HAL_TRANSFORM_ROT_270;
+            break;
+          case DRM_MODE_ROTATE_0 | DRM_MODE_REFLECT_X | DRM_MODE_ROTATE_90 :
+            usage = IM_HAL_TRANSFORM_FLIP_H | IM_HAL_TRANSFORM_ROT_90;
+            break;
+          case DRM_MODE_ROTATE_0 | DRM_MODE_REFLECT_Y | DRM_MODE_ROTATE_90:
+            usage = IM_HAL_TRANSFORM_FLIP_V | IM_HAL_TRANSFORM_ROT_90;
+            break;
+          default:
+            usage = 0;
+            ALOGE_IF(LogLevel(DBG_DEBUG),"Unknow sf transform 0x%x", drmLayer->transform);
+          }
+
+
+          IM_STATUS im_state;
+          // Call Im2d 格式转换
+          im_state = imcheck_t(src, dst, pat, src_rect, dst_rect, pat_rect, usage | IM_ASYNC);
+          if(im_state != IM_STATUS_NOERROR){
+            HWC2_ALOGE("call im2d scale fail, %s",imStrError(im_state));
+            break;
+          }
+
+          hwc_frect_t source_crop;
+          source_crop.left   = dst_rect.x;
+          source_crop.top    = dst_rect.y;
+          source_crop.right  = dst_rect.x + dst_rect.width;
+          source_crop.bottom = dst_rect.y + dst_rect.height;
+          drmLayer->UpdateAndStoreInfoFromDrmBuffer(dst_buffer->GetHandle(),
+                                                    dst_buffer->GetFd(),
+                                                    dst_buffer->GetFormat(),
+                                                    dst_buffer->GetWidth(),
+                                                    dst_buffer->GetHeight(),
+                                                    dst_buffer->GetStride(),
+                                                    dst_buffer->GetHeightStride(),
+                                                    dst_buffer->GetByteStride(),
+                                                    dst_buffer->GetSize(),
+                                                    dst_buffer->GetUsage(),
+                                                    dst_buffer->GetFourccFormat(),
+                                                    dst_buffer->GetModifier(),
+                                                    dst_buffer->GetName(),
+                                                    source_crop,
+                                                    dst_buffer->GetBufferId(),
+                                                    dst_buffer->GetGemHandle(),
+                                                    DRM_MODE_ROTATE_0);
+          rga_layer_ready = true;
+          drmLayer->pRgaBuffer_ = dst_buffer;
+          drmLayer->bUseRga_ = true;
+          break;
+        }else{
+          dst_buffer = rgaBufferQueue_->BackDrmBuffer();
+
+          if(dst_buffer == NULL){
+            HWC2_ALOGD_IF_DEBUG("DequeueDrmBuffer fail!, skip this policy.");
+            break;
+          }
+
+          hwc_frect_t source_crop;
+          source_crop.left  = 0;
+          source_crop.top   = 0;
+          source_crop.right =   ALIGN_DOWN((int)(drmLayer->display_frame.right  - drmLayer->display_frame.left),2);
+          source_crop.bottom  = ALIGN_DOWN((int)(drmLayer->display_frame.bottom - drmLayer->display_frame.top),2);
+          drmLayer->UpdateAndStoreInfoFromDrmBuffer(dst_buffer->GetHandle(),
+                                                    dst_buffer->GetFd(),
+                                                    dst_buffer->GetFormat(),
+                                                    dst_buffer->GetWidth(),
+                                                    dst_buffer->GetHeight(),
+                                                    dst_buffer->GetStride(),
+                                                    dst_buffer->GetHeightStride(),
+                                                    dst_buffer->GetByteStride(),
+                                                    dst_buffer->GetSize(),
+                                                    dst_buffer->GetUsage(),
+                                                    dst_buffer->GetFourccFormat(),
+                                                    dst_buffer->GetModifier(),
+                                                    dst_buffer->GetName(),
+                                                    source_crop,
+                                                    dst_buffer->GetBufferId(),
+                                                    dst_buffer->GetGemHandle(),
+                                                    DRM_MODE_ROTATE_0);
+          use_laster_rga_layer = true;
+          drmLayer->bUseRga_ = true;
+          drmLayer->pRgaBuffer_ = dst_buffer;
+          break;
+        }
+      }
+  }
+  if(rga_layer_ready){
+    ALOGD_IF(LogLevel(DBG_DEBUG), "%s:line=%d rga layer ready, to matchPlanes",__FUNCTION__,__LINE__);
+    int ret = 0;
+    if(ctx.request.iSkipCnt > 0){
+      ret = TryMixSkipPolicy(composition,layers,crtc,plane_groups);
+    }else{
+      ret = TryOverlayPolicy(composition,layers,crtc,plane_groups);
+      if(ret){
+        ret = TryMixVideoPolicy(composition,layers,crtc,plane_groups);
+      }
+    }
+    if(!ret){ // Match sucess, to call im2d interface
+      for(auto &drmLayer : layers){
+        if(drmLayer->bUseRga_){
+
+          im_opt_t imOpt;
+          memset(&imOpt, 0x00, sizeof(im_opt_t));
+          imOpt.core = IM_SCHEDULER_RGA2_CORE0;
+
+          IM_STATUS im_state = improcess(src, dst, pat, src_rect, dst_rect, pat_rect, 0, &releaseFence, &imOpt, usage | IM_ASYNC);
+          if(im_state != IM_STATUS_SUCCESS){
+            HWC2_ALOGE("call im2d scale fail, %s",imStrError(im_state));
+            rgaBufferQueue_->QueueBuffer(dst_buffer);
+            drmLayer->ResetInfoFromStore();
+            drmLayer->bUseRga_ = false;
+            ret = -1;
+            break;
+          }
+          dst_buffer->SetFinishFence(dup(releaseFence));
+          drmLayer->pRgaBuffer_ = dst_buffer;
+          drmLayer->acquire_fence = sp<AcquireFence>(new AcquireFence(releaseFence));
+          rgaBufferQueue_->QueueBuffer(dst_buffer);
+          last_buffer_id = drmLayer->uBufferId_;
+          return ret;
+        }
+      }
+      ResetLayerFromTmp(layers,tmp_layers);
+      return ret;
+    }else{ // Match fail, skip rga policy
+      HWC2_ALOGD_IF_DEBUG(" MatchPlanes fail! reset DrmHwcLayer.");
+      for(auto &drmLayer : layers){
+        if(drmLayer->bUseRga_){
+          rgaBufferQueue_->QueueBuffer(dst_buffer);
+          drmLayer->ResetInfoFromStore();
+          drmLayer->bUseRga_ = false;
+        }
+      }
+      ResetLayerFromTmp(layers,tmp_layers);
+      return -1;
+    }
+  }else if(use_laster_rga_layer){
+    ALOGD_IF(LogLevel(DBG_DEBUG), "%s:line=%d rga layer ready, to matchPlanes",__FUNCTION__,__LINE__);
+    int ret = -1;
+    if(ctx.request.iSkipCnt > 0){
+      ret = TryMixSkipPolicy(composition,layers,crtc,plane_groups);
+    }else{
+      ret = TryOverlayPolicy(composition,layers,crtc,plane_groups);
+      if(ret){
+        ret = TryMixVideoPolicy(composition,layers,crtc,plane_groups);
+      }
+    }
+    if(!ret){ // Match sucess, to call im2d interface
+      HWC2_ALOGD_IF_DEBUG("Use last rga layer.");
+      return ret;
+    }
+  }
+  HWC2_ALOGD_IF_DEBUG("fail!, No layer use RGA policy.");
+  ResetLayerFromTmp(layers,tmp_layers);
+  return -1;
+}
+
 int Vop356x::TryMixSkipPolicy(
     std::vector<DrmCompositionPlane> *composition,
     std::vector<DrmHwcLayer*> &layers, DrmCrtc *crtc,
@@ -1533,6 +1848,13 @@ int Vop356x::TryMixPolicy(
     if(!ret)
       return 0;
   }
+
+  if(ctx.state.setHwcPolicy.count(HWC_RGA_OVERLAY_LOPICY)){
+    ret = TryRgaOverlayPolicy(composition,layers,crtc,plane_groups);
+    if(!ret)
+      return 0;
+  }
+
   if(ctx.state.setHwcPolicy.count(HWC_MIX_UP_LOPICY)){
     ret = TryMixUpPolicy(composition,layers,crtc,plane_groups);
     if(!ret)
@@ -1942,6 +2264,13 @@ void Vop356x::InitStateContext(
   ALOGI_IF(LogLevel(DBG_DEBUG),"%s,line=%d bMultiAreaEnable=%d, bMultiAreaScaleEnable=%d",
             __FUNCTION__,__LINE__,ctx.state.bMultiAreaEnable,ctx.state.bMultiAreaScaleEnable);
 
+  DrmDevice *drm = crtc->getDrmDevice();
+  DrmConnector *conn = drm->GetConnectorForDisplay(crtc->display());
+  DrmMode mode = conn->current_mode();
+  ctx.state.iDisplayWidth_ = mode.h_display();
+  ctx.state.iDisplayHeight_ = mode.v_display();
+
+
   // Commit mirror function
   InitCrtcMirror(layers,plane_groups,crtc);
 
@@ -2145,8 +2474,10 @@ void Vop356x::TryMix(){
   ctx.state.setHwcPolicy.insert(HWC_MIX_LOPICY);
   ctx.state.setHwcPolicy.insert(HWC_MIX_UP_LOPICY);
   ctx.state.setHwcPolicy.insert(HWC_MIX_DOWN_LOPICY);
-  if(ctx.support.iYuvCnt > 0 || ctx.support.iAfbcdYuvCnt > 0)
+  if(ctx.support.iYuvCnt > 0 || ctx.support.iAfbcdYuvCnt > 0){
+    ctx.state.setHwcPolicy.insert(HWC_RGA_OVERLAY_LOPICY);
     ctx.state.setHwcPolicy.insert(HWC_MIX_VIDEO_LOPICY);
+  }
   if(ctx.request.iSkipCnt > 0)
     ctx.state.setHwcPolicy.insert(HWC_MIX_SKIP_LOPICY);
 }

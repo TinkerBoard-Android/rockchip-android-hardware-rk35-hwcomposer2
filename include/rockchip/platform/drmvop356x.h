@@ -38,6 +38,7 @@
 
 #include "platform.h"
 #include "drmdevice.h"
+#include "drmbufferqueue.h"
 
 #include <cutils/properties.h>
 
@@ -124,6 +125,9 @@ typedef struct StateContext{
   bool bMultiAreaMode=false;
   bool bSmartScaleEnable=false;
 
+  // rga policy
+  bool bRgaPolicyEnable=false;
+
   // Video state
   bool bLargeVideo=false;
   bool bDisableFBAfbcd=false;
@@ -131,6 +135,10 @@ typedef struct StateContext{
   // Soc id
   int iSocId=0;
   std::set<ComposeMode> setHwcPolicy;
+
+  // resolution mode
+  int iDisplayWidth_;
+  int iDisplayHeight_;
 } StaCtx;
 
 typedef struct DrmVop2Context{
@@ -140,7 +148,10 @@ typedef struct DrmVop2Context{
 } Vop2Ctx;
 
  public:
-  Vop356x(){ Init(); }
+  Vop356x(){ 
+    rgaBufferQueue_=std::make_shared<DrmBufferQueue>();
+    Init(); 
+  }
   void Init();
   bool SupportPlatform(uint32_t soc_id);
   int TryHwcPolicy(std::vector<DrmCompositionPlane> *composition,
@@ -153,6 +164,9 @@ typedef struct DrmVop2Context{
 
  protected:
   int TryOverlayPolicy(std::vector<DrmCompositionPlane> *composition,
+                        std::vector<DrmHwcLayer*> &layers, DrmCrtc *crtc,
+                        std::vector<PlaneGroup *> &plane_groups);
+  int TryRgaOverlayPolicy(std::vector<DrmCompositionPlane> *composition,
                         std::vector<DrmHwcLayer*> &layers, DrmCrtc *crtc,
                         std::vector<PlaneGroup *> &plane_groups);
   int TryMixSkipPolicy(std::vector<DrmCompositionPlane> *composition,
@@ -227,6 +241,7 @@ typedef struct DrmVop2Context{
                      DrmCompositionPlane::Type type, DrmCrtc *crtc,
                      std::pair<int, std::vector<DrmHwcLayer*>> layers, int zpos, bool match_best);
  private:
+  std::shared_ptr<DrmBufferQueue> rgaBufferQueue_;
   Vop2Ctx ctx;
 };
 
